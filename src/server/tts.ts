@@ -34,6 +34,7 @@ export async function sarvamStream(opts: {
   speaker?: string;
   pace?: number;
   signal?: AbortSignal;
+  language?: string;
 }): Promise<Response> {
   const key = process.env.SARVAM_API_KEY;
   if (!key) throw new TTSError("Natural voice is not configured (SARVAM_API_KEY missing).", 503);
@@ -49,7 +50,7 @@ export async function sarvamStream(opts: {
       headers: { "api-subscription-key": key, "Content-Type": "application/json" },
       body: JSON.stringify({
         text,
-        target_language_code: TTS.language(),
+        target_language_code: opts.language || TTS.language(),
         speaker: opts.speaker || TTS.defaultSpeaker(opts.gender),
         model: TTS.model(),
         pace: Math.min(2, Math.max(0.5, opts.pace ?? 1)),

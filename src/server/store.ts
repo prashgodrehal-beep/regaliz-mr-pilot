@@ -328,5 +328,23 @@ export const repo = {
       return a;
     }),
 
+  /** Removes an unscored practice session. Scored attempts are never deleted this way. */
+  discardDetailing: (id: string) =>
+    db().write(async (s) => {
+      const a = await s.get<DetailingAttempt>("detailing", id, true);
+      if (!a) return "missing" as const;
+      if (a.evaluation) return "scored" as const;
+      await s.del("detailing", id);
+      return "deleted" as const;
+    }),
+  /** Clears an MR's leftover unscored sessions for a brand (closed tab, abandoned practice). */
+  purgeUnscored: (orgId: string, repName: string, brandId: string) =>
+    db().write(async (s) => {
+      const mine = await s.list<DetailingAttempt>("detailing", orgId, { repName, brandId });
+      let n = 0;
+      for (const a of mine) if (!a.evaluation) { await s.del("detailing", a.id); n++; }
+      return n;
+    }),
+
   reset: () => db().write((s) => s.clear()),
 };

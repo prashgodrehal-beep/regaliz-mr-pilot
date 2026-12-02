@@ -26,7 +26,7 @@ export interface SpeakResult {
 
 export interface VoiceEngine {
   start(): Promise<void>;
-  speak(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }, audioUrl?: string): Promise<SpeakResult>;
+  speak(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }, audio?: string | string[]): Promise<SpeakResult>;
   stopSpeaking(): void;
   setMuted(m: boolean): void;
   setMode(m: InputMode): void;
@@ -44,6 +44,8 @@ export interface VoiceEvents {
   onBargeIn: () => void;
   /** Natural voice failed for a turn; the browser voice was used instead. */
   onVoiceFallback?: (reason: string) => void;
+  /** The other side's voice actually became audible (for reply-time measurement). */
+  onSpeakStart?: () => void;
 }
 
 export type VoiceErrorCode = "permission" | "no-device" | "unsupported" | "insecure" | "embedded" | "speech-service" | "unknown";
@@ -173,6 +175,12 @@ export class BrowserVoice implements VoiceEngine {
   private speaking = false;
   private speakingText = "";
   private fetchCtrl: AbortController | null = null;
+  private audibleSent = false;
+  private audible() {
+    if (this.audibleSent) return;
+    this.audibleSent = true;
+    this.ev.onSpeakStart?.();
+  }
   private interruptedFlag = false;
   private resolveSpeak: ((r: SpeakResult) => void) | null = null;
   private speakStart = 0;
@@ -280,7 +288,17 @@ export class BrowserVoice implements VoiceEngine {
     this.lastInterim = interim.trim();
     this.ev.onInterim((this.buffer.map((b) => b.text).join(" ") + " " + interim).trim());
     if (this.flushTimer) clearTimeout(this.flushTimer);
-    if (this.mode === "handsfree") this.flushTimer = setTimeout(() => this.flush(), this.silenceMs);
+    if (this.mode === "handsfree") {
+      // A lone "okay" or "yes doctor" is usually a pause, not a finished turn: give the MR a little longer.
+      const said = (this.buffer.map((b) => b.text).join(" ") + " " + interim).trim().split(/\s+/).filter(Boolean).length;
+      this.flushTimer = setTimeout(() => this.flush(), this.silenceMs + (said <= 2 ? 900 : 0));
+    }
+  }
+
+  /** True while the MR is speaking (or has spoken in the last moment and hasn't finished the turn yet). */
+  isUserTalking(): boolean {
+    if (this.muted) return false;
+    return this.uttStart != null || !!this.lastInterim || this.buffer.length > 0;
   }
 
   private flush() {
@@ -325,15 +343,17 @@ export class BrowserVoice implements VoiceEngine {
     this.ev.onBargeIn();
   }
 
-  speak(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }, audioUrl?: string): Promise<SpeakResult> {
+  speak(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }, audio?: string | string[]): Promise<SpeakResult> {
+    const urls = (Array.isArray(audio) ? audio : audio ? [audio] : []).filter(Boolean);
     return new Promise((resolve) => {
+      this.audibleSent = false;
       this.speaking = true;
       this.speakingText = text;
       this.interruptedFlag = false;
       this.speakStart = this.now();
       this.resolveSpeak = resolve;
       this.ev.onState("customer");
-      if (audioUrl) this.playNatural(text, voice, audioUrl);
+      if (urls.length) this.playNatural(text, voice, urls);
       else this.playBrowser(text, voice);
     });
   }
@@ -349,53 +369,124 @@ export class BrowserVoice implements VoiceEngine {
   };
 
   /**
-   * Natural voice: downloads the whole doctor line (MP3 via our server from Sarvam), then plays it.
-   * Downloading first costs well under a second but avoids gaps when the network stutters mid-sentence.
-   * Falls back to the browser voice if the download fails.
+   * Natural voice (Sarvam, via our server).
+   * - All parts of the line are requested at once, so sentence 2 is being voiced while sentence 1 plays.
+   * - Each part starts playing once about 0.8 s of audio has arrived (a small buffer against network hiccups),
+   *   instead of waiting for the whole clip. Browsers without MediaSource download each part fully first.
+   * - Falls back to the browser voice for whatever is left if a part fails.
    */
-  private playNatural(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }, url: string) {
-    const a = this.audio ?? new Audio();
-    this.audio = a;
+  private playNatural(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }, urls: string[]) {
     const ctrl = new AbortController();
     this.fetchCtrl = ctrl;
-    const guard = setTimeout(() => ctrl.abort(), 20000);
-    const fallback = (reason: string) => {
+    const guard = setTimeout(() => { if (!this.audibleSent) ctrl.abort(); }, 20000);
+    const partText = (u: string) => { try { return new URL(u, location.origin).searchParams.get("text"); } catch { return null; } };
+    const fetches = urls.map((u) => {
+      const p = fetch(u, { signal: ctrl.signal, cache: "no-store" });
+      p.catch(() => {}); // a part we never reach (interrupted) must not raise an unhandled error
+      return p;
+    });
+    const stillMine = () => this.fetchCtrl === ctrl && !!this.resolveSpeak && !this.interruptedFlag;
+    const fallback = (from: number, reason: string) => {
+      clearTimeout(guard);
+      if (this.fetchCtrl === ctrl) this.fetchCtrl = null;
       if (!this.resolveSpeak || this.interruptedFlag) return this.finishSpeaking();
       this.ev.onVoiceFallback?.(reason);
-      this.playBrowser(text, voice);
+      const rest = from === 0 ? text : urls.slice(from).map((u) => partText(u) ?? "").join(" ").trim() || text;
+      this.playBrowser(rest, voice);
     };
-    fetch(url, { signal: ctrl.signal, cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`status ${res.status}`);
-        const blob = await res.blob();
-        if (!blob.size) throw new Error("empty audio");
-        return blob;
-      })
-      .then((blob) => {
-        clearTimeout(guard);
-        if (this.fetchCtrl !== ctrl) return; // interrupted or replaced while downloading
-        this.fetchCtrl = null;
-        if (!this.resolveSpeak || this.interruptedFlag) return;
-        const obj = URL.createObjectURL(blob);
-        const done = () => {
-          a.onended = a.onerror = null;
-          URL.revokeObjectURL(obj);
-        };
-        a.onended = () => { done(); this.finishSpeaking(); };
-        a.onerror = () => { done(); fallback("Natural voice could not be played."); };
-        a.dataset.vpSrc = url; // for diagnostics and tests
-        a.src = obj;
-        a.play().catch((e) => {
-          if (e?.name === "AbortError") return; // paused by an interruption
-          a.onerror?.(new Event("error") as any);
+    (async () => {
+      for (let i = 0; i < urls.length; i++) {
+        if (!stillMine()) return;
+        let res: Response;
+        try {
+          res = await fetches[i];
+          if (!res.ok) throw new Error(`status ${res.status}`);
+        } catch {
+          if (ctrl.signal.aborted && this.interruptedFlag) return; // the MR cut in
+          return fallback(i, "Natural voice unavailable for this turn.");
+        }
+        const r = await this.playResponse(res, ctrl, urls[i]);
+        if (r === "interrupted") return;
+        if (r === "failed") return fallback(i, "Natural voice could not be played.");
+      }
+      clearTimeout(guard);
+      if (this.fetchCtrl === ctrl) this.fetchCtrl = null;
+      this.finishSpeaking();
+    })();
+  }
+
+  /** Plays one MP3 response. Resolves when it ends, fails, or is interrupted. */
+  private playResponse(res: Response, ctrl: AbortController, url: string): Promise<"done" | "failed" | "interrupted"> {
+    const a = this.audio ?? new Audio();
+    this.audio = a;
+    const MS: typeof MediaSource | undefined = (window as any).MediaSource;
+    const canStream = !!(MS && res.body && MS.isTypeSupported?.("audio/mpeg"));
+    return new Promise((resolve) => {
+      let settled = false;
+      let obj = "";
+      const done = (r: "done" | "failed" | "interrupted") => {
+        if (settled) return;
+        settled = true;
+        a.onended = a.onerror = a.onplaying = null;
+        ctrl.signal.removeEventListener("abort", onAbort);
+        if (obj) URL.revokeObjectURL(obj);
+        resolve(r);
+      };
+      const onAbort = () => done("interrupted");
+      ctrl.signal.addEventListener("abort", onAbort);
+      const play = () => a.play().catch((e) => { if (e?.name !== "AbortError") done("failed"); });
+      a.onended = () => done("done");
+      a.onerror = () => done("failed");
+      a.onplaying = () => this.audible();
+      a.dataset.vpSrc = url; // for diagnostics and tests
+
+      if (!canStream) {
+        res.blob().then((blob) => {
+          if (settled) return;
+          if (!blob.size) return done("failed");
+          obj = URL.createObjectURL(blob);
+          a.src = obj;
+          play();
+        }, () => done(ctrl.signal.aborted ? "interrupted" : "failed"));
+        return;
+      }
+
+      const ms = new MS!();
+      obj = URL.createObjectURL(ms);
+      a.src = obj;
+      let started = false;
+      let finished = false;
+      const START_BUFFER_S = 0.8;
+      const maybeStart = () => {
+        if (started || settled) return;
+        const b = a.buffered;
+        const ahead = b.length ? b.end(b.length - 1) - a.currentTime : 0;
+        if (ahead >= START_BUFFER_S || finished) { started = true; play(); }
+      };
+      ms.addEventListener("sourceopen", async () => {
+        let sb: SourceBuffer;
+        try { sb = ms.addSourceBuffer("audio/mpeg"); } catch { return done("failed"); }
+        const append = (chunk: Uint8Array) => new Promise<void>((ok, bad) => {
+          sb.addEventListener("updateend", () => ok(), { once: true });
+          sb.addEventListener("error", () => bad(new Error("append")), { once: true });
+          sb.appendBuffer(chunk as unknown as BufferSource);
         });
-      })
-      .catch(() => {
-        clearTimeout(guard);
-        if (this.fetchCtrl === ctrl) this.fetchCtrl = null;
-        if (ctrl.signal.aborted && this.interruptedFlag) return; // the MR cut in while it was downloading
-        fallback("Natural voice unavailable for this turn.");
-      });
+        const reader = res.body!.getReader();
+        try {
+          for (;;) {
+            const { done: end, value } = await reader.read();
+            if (settled) return;
+            if (end) break;
+            if (value?.byteLength) { await append(value); maybeStart(); }
+          }
+          finished = true;
+          if (ms.readyState === "open") ms.endOfStream();
+          maybeStart();
+        } catch {
+          done(ctrl.signal.aborted ? "interrupted" : "failed");
+        }
+      }, { once: true });
+    });
   }
 
   private playBrowser(text: string, voice: { gender: "female" | "male"; rate: number; pitch: number }) {
@@ -407,6 +498,7 @@ export class BrowserVoice implements VoiceEngine {
     u.lang = v?.lang ?? "en-IN";
     u.rate = voice.rate;
     u.pitch = voice.pitch;
+    u.onstart = () => this.audible();
     u.onend = this.finishSpeaking;
     u.onerror = this.finishSpeaking;
     // Safety net: some browsers never fire onend.

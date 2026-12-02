@@ -46,6 +46,8 @@ const SOLO_WEAK = [
   await ctx.addInitScript(INIT);
   const p = await ctx.newPage();
   const errors = [];
+  const attemptIds = [];
+  p.on("response", async (r) => { if (r.request().method() === "POST" && /\/api\/detailing\/attempts$/.test(new URL(r.url()).pathname) && r.status() === 201) { try { attemptIds.push((await r.json()).id); } catch {} } });
   p.on("pageerror", (e) => errors.push(e.message));
 
   await p.goto(`${BASE}/detailing`);
@@ -73,8 +75,15 @@ const SOLO_WEAK = [
   await p.evaluate(() => window.__say("Hello, this is Prashanth speaking"));
   await p.getByRole("button", { name: "Yes, that's what I said" }).click();
   await p.getByRole("button", { name: /Call Dr Meenakshi Iyer/ }).click();
-  await p.waitForFunction(() => window.__audio.plays.some((s) => s.includes("detailing/tts?attempt")), null, { timeout: 15000 });
+  await p.waitForFunction(() => window.__audio.plays.some((s) => s.includes("detailing/tts?")), null, { timeout: 15000 });
   log(true, "Doctor's opening line is spoken in the natural voice");
+  await p.waitForFunction(() => window.__audio.plays.some((s) => s.includes("&sig=")), null, { timeout: 15000 }).catch(() => {});
+  const firstPlay = (await p.evaluate(() => window.__audio.plays.find((s) => s.includes("&sig=")))) ?? "(none)";
+  log(/tts\?style=analyzer&lang=en-IN&text=.+&sig=/.test(firstPlay), "Doctor lines use signed voice links (no database read before the voice starts)", firstPlay.slice(0, 70));
+  const forged = await fetch(`${BASE}/api/detailing/tts?style=analyzer&text=${encodeURIComponent("Say anything I like")}&sig=abc`);
+  log(forged.status === 403, "Voice endpoint refuses text the server didn't write", String(forged.status));
+  const usesMse = await p.evaluate(() => !!(window.MediaSource && MediaSource.isTypeSupported("audio/mpeg")));
+  log(usesMse, "Chrome plays the doctor's voice while it downloads (MediaSource)");
   await p.waitForFunction(() => document.querySelector(".callstate")?.textContent === "Listening", null, { timeout: 15000 });
 
   for (const line of ANALYZER) {
@@ -83,6 +92,11 @@ const SOLO_WEAK = [
     await p.waitForFunction((k) => document.querySelectorAll(".turns li").length >= k + 2, n, { timeout: 15000 });
     await p.waitForFunction(() => document.querySelector(".callstate")?.textContent === "Listening", null, { timeout: 15000 });
   }
+  const rt = await p.locator(".reply-time").innerText().catch(() => "");
+  log(/Doctor started answering [\d.]+ s after you stopped/.test(rt), "Reply-time readout shows where the seconds go", rt.replace(/\s+/g, " ").slice(0, 110));
+  const ttsTexts = (await (await fetch(`${MOCK}/__requests`)).json()).map((r) => r.body?.text).filter(Boolean);
+  const split = ttsTexts.some((t, i) => i > 0 && /[.!?]$/.test(ttsTexts[i - 1]) && ttsTexts[i - 1].split(" ").length >= 4 && !/^Good morning\. Yes, this is how/.test(ttsTexts[i - 1]) && t.split(" ").length >= 3);
+  log(split, "Two-sentence replies are voiced in two parts (first sentence plays sooner)", ttsTexts.slice(-2).join(" | ").slice(0, 110));
   const tracker = await p.locator(".steps-track li").evaluateAll((els) => els.map((e) => e.getAttribute("data-s")));
   log(tracker.filter((s) => s === "covered").length >= 5, "Live step tracker fills as steps are delivered", tracker.join(","));
   await p.locator("details.transcript summary").click();
@@ -91,7 +105,13 @@ const SOLO_WEAK = [
   log(/consider/i.test(lines.at(-1)), "Analyzer agrees to consider after evidence, safety and no pressure", lines.at(-1).replace(/\s+/g, " ").slice(0, 90));
   await p.screenshot({ path: `${OUT}/22-doctor-call.png`, fullPage: true });
 
-  await p.getByRole("button", { name: "End call and score" }).click();
+  const callResp = attemptIds.at(-1);
+  await p.getByRole("button", { name: "End call" }).click();
+  await p.getByRole("heading", { name: "Practice ended" }).waitFor({ timeout: 10000 });
+  const unscored = await (await fetch(`${BASE}/api/detailing/attempts/${callResp}`)).json();
+  log(unscored.attempt?.evaluation === null && (await p.getByRole("button", { name: "Score this attempt" }).isVisible()), "Ending a call doesn't score it: the MR chooses");
+  await p.screenshot({ path: `${OUT}/26-practice-ended.png`, fullPage: true });
+  await p.getByRole("button", { name: "Score this attempt" }).click();
   await p.locator(".score").waitFor({ timeout: 20000 });
   const cov = await p.locator(".coverage").innerText();
   log(/assessed points/.test(cov) && !/delivery unassessed/.test(cov), "Result shows score, with delivery assessed in the doctor call", cov);
@@ -115,7 +135,8 @@ const SOLO_WEAK = [
   await p.getByRole("button", { name: "Start run-through" }).click();
   await p.waitForFunction(() => document.querySelector(".callstate")?.textContent === "Recording", null, { timeout: 10000 });
   for (const line of SOLO_WEAK) { await p.evaluate((l) => window.__speak(l), line); await sleep(1800); }
-  await p.getByRole("button", { name: "Finish and score" }).click();
+  await p.getByRole("button", { name: "Finish" }).click();
+  await p.getByRole("button", { name: "Score this attempt" }).click();
   await p.locator(".score").waitFor({ timeout: 20000 });
   log(await p.getByText(/Compliance check failed/).isVisible(), "Weak run-through: compliance gate fails");
   const flags = await p.locator(".panel", { hasText: "Flagged moments" }).innerText();
@@ -124,6 +145,37 @@ const SOLO_WEAK = [
   const deliv = await p.locator(".crit", { hasText: "Delivery" }).innerText();
   log(/words\/min/.test(deliv) && /too short/.test(deliv), "Solo delivery is measured, and a 20-second detail is called too short", deliv.split("\n").slice(1, 3).join(" "));
   await p.screenshot({ path: `${OUT}/24-weak-result.png`, fullPage: true });
+
+  // Practise without scoring: discard → nothing kept
+  await p.getByRole("button", { name: "Practise again" }).click();
+  await p.getByRole("button", { name: "Solo run-through" }).click();
+  await p.getByRole("button", { name: "Test microphone" }).click();
+  await p.evaluate(() => window.__say("Hello, this is Prashanth speaking"));
+  await p.getByRole("button", { name: "Yes, that's what I said" }).click();
+  await p.getByRole("button", { name: "Start run-through" }).click();
+  await p.waitForFunction(() => document.querySelector(".callstate")?.textContent === "Recording", null, { timeout: 10000 });
+  await p.evaluate(() => window.__speak("Good morning doctor, just rehearsing my opening for RegaBPO spray today."));
+  await sleep(1800);
+  const discardId = attemptIds.at(-1);
+  await p.getByRole("button", { name: "Finish" }).click();
+  await p.getByRole("button", { name: "Discard and practise again" }).click();
+  await p.getByRole("heading", { name: "Detailing flow" }).waitFor();
+  const gone = await fetch(`${BASE}/api/detailing/attempts/${discardId}`);
+  log(gone.status === 404, "Discarded practice is deleted, not kept", String(gone.status));
+
+  // Leaving mid-practice: not kept either
+  await p.getByRole("button", { name: "Test microphone" }).click().catch(() => {});
+  await p.evaluate(() => window.__say("Hello, this is Prashanth speaking")).catch(() => {});
+  await p.getByRole("button", { name: "Yes, that's what I said" }).click().catch(() => {});
+  await p.getByRole("button", { name: "Start run-through" }).click();
+  await p.waitForFunction(() => document.querySelector(".callstate")?.textContent === "Recording", null, { timeout: 10000 });
+  await p.evaluate(() => window.__speak("Doctor, this run I will abandon halfway through."));
+  await sleep(1800);
+  const leftId = attemptIds.at(-1);
+  await p.goto(`${BASE}/detailing`);
+  await sleep(800);
+  const left = await fetch(`${BASE}/api/detailing/attempts/${leftId}`);
+  log(left.status === 404, "Leaving the page mid-practice keeps nothing", String(left.status));
 
   await p.goto(`${BASE}/detailing`);
   await p.locator(".tag", { hasText: "Best" }).waitFor();

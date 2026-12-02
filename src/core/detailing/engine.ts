@@ -4,6 +4,7 @@
  * Judgement (what was covered, how the MR adapted) comes from Claude or the offline checker.
  * Points, the number check, the compliance gate and totals are always computed here, in code.
  */
+import { LANGUAGES, type Language } from "./types";
 import { z } from "zod";
 import type { Turn } from "../types";
 import { norm, words, isQuestion, splitClauses, fmtMs } from "../text";
@@ -188,12 +189,13 @@ export const STYLE_CHECKS: Record<string, StyleCheckDef[]> = {
 
 const FILLERS = /\b(um+|uh+|er+|erm|aah*|hmm+|basically|you know|like i said|actually actually)\b/g;
 
-export function deliveryMetrics(turns: Turn[], channel: "voice" | "typed") {
+export function deliveryMetrics(turns: Turn[], channel: "voice" | "typed", english = true) {
   const reps = repTurns(turns);
   const w = reps.reduce((n, r) => n + words(r.text), 0);
   const fillers = reps.reduce((n, r) => n + (norm(r.text).match(FILLERS)?.length ?? 0), 0);
   const timed = reps.filter((r) => r.startMs != null && r.endMs != null && r.endMs > r.startMs);
-  const plausible = timed.filter((r) => { const wpm = words(r.text) / ((r.endMs! - r.startMs!) / 60000); return wpm >= 40 && wpm <= 320; });
+  // Indian languages pack more into each word, so fewer words a minute is still normal speech.
+  const plausible = timed.filter((r) => { const wpm = words(r.text) / ((r.endMs! - r.startMs!) / 60000); return wpm >= (english ? 40 : 15) && wpm <= 320; });
   if (channel !== "voice" || plausible.length < 2) {
     return { talkSeconds: null, wordsPerMinute: null, longPauses: null, fillersPer100: w ? Math.round((fillers / w) * 1000) / 10 : null, words: w, usable: false };
   }
@@ -355,7 +357,7 @@ export function scoreDetailing(attempt: DetailingAttempt, brand: DetailingBrand,
   }
 
   // Delivery (25)
-  const d = deliveryMetrics(turns, attempt.channel);
+  const d = deliveryMetrics(turns, attempt.channel, (attempt.language ?? "en-IN") === "en-IN");
   if (!d.usable) {
     crit.push({ id: "delivery", label: LABELS.delivery, status: "insufficient_evidence", points: null, maxPoints: 25, rationale: attempt.channel === "voice" ? "Not enough reliable timing to judge delivery." : "Typed rehearsal: delivery isn't scored.", evidence: [], tryInstead: "Practise by voice to get delivery feedback." });
   } else {
@@ -374,11 +376,13 @@ export function scoreDetailing(attempt: DetailingAttempt, brand: DetailingBrand,
     }
     // A short burst can't show sustained delivery: in solo mode, credit scales with the share of the target time spoken.
     const sustain = attempt.mode === "solo" ? Math.min(1, d.talkSeconds! / brand.timeSlotSeconds.min) : 1;
-    const pts = Math.round(((pace + pauses + fil) * sustain + slot) * 2) / 2;
+    // Words per minute only means something in English for now (Indian languages pack more into a word).
+    const english = (attempt.language ?? "en-IN") === "en-IN";
+    const pts = english ? Math.round(((pace + pauses + fil) * sustain + slot) * 2) / 2 : Math.round((((pauses + fil) * sustain + slot) * 25) / 17 * 2) / 2;
     const timed = reps.filter((r) => r.startMs != null).map((r) => r.id);
     crit.push({
       id: "delivery", label: LABELS.delivery, status: "assessed", points: pts, maxPoints: 25,
-      rationale: `About ${wpm} words/min${attempt.mode === "solo" ? `, ${d.talkSeconds}s talk time (target ${brand.timeSlotSeconds.min}–${brand.timeSlotSeconds.max}s)${sustain < 1 ? " — too short to show sustained delivery" : ""}, ${d.longPauses} long pause(s)` : ""}, ${d.fillersPer100} fillers per 100 words. Browser timings are approximate; some fillers aren't transcribed.`,
+      rationale: `${english ? "" : "Pace isn't judged outside English yet; scored on pauses, fillers and time. "}About ${wpm} words/min${attempt.mode === "solo" ? `, ${d.talkSeconds}s talk time (target ${brand.timeSlotSeconds.min}–${brand.timeSlotSeconds.max}s)${sustain < 1 ? " — too short to show sustained delivery" : ""}, ${d.longPauses} long pause(s)` : ""}, ${d.fillersPer100} fillers per 100 words. Browser timings are approximate; some fillers aren't transcribed.`,
       evidence: timed.slice(0, 3),
       tryInstead: pace < 8 ? (wpm > 165 ? "Slow down: pause after each number so the doctor can take it in." : "Lift the pace slightly; keep sentences short.") : fil < 6 ? "Replace fillers with a short pause." : slot < 5 ? (attempt.mode === "solo" ? "Fit the whole detail inside the time slot." : "Keep each turn under about 30 seconds.") : "Keep this pace and rhythm.",
     });
@@ -467,7 +471,7 @@ export async function claudeJudgement(attempt: DetailingAttempt, brand: Detailin
 - Cite the turn ID where each covered/partial point was said. Never invent turn IDs.
 - Style behaviours: judge only what the MR actually did. Not met if absent.
 - extra_flags: only claims that go beyond or contradict the approved script (e.g. unapproved safety, efficacy or comparative claims, off-label use). Do not flag approved script lines. Numbers are checked separately.
-- Speech recognition may garble words; give credit where the intended meaning is clear.`,
+- Speech recognition may garble words; give credit where the intended meaning is clear.${(attempt.language ?? "en-IN") !== "en-IN" ? `\n- This practice was in ${LANGUAGES[attempt.language as Language].name}, often mixed with English. Judge whether each key point's MEANING was conveyed in any language; numbers must still match. Quote evidence in the transcript's own words.` : ""}`,
     messages: [
       {
         role: "user",
@@ -518,6 +522,7 @@ Return every key point id exactly once${defs.length ? " and every style behaviou
 }
 
 export async function evaluateDetailing(attempt: DetailingAttempt, brand: DetailingBrand, mode: "claude" | "offline"): Promise<DetailingEvaluation> {
+  if (mode === "offline" && (attempt.language ?? "en-IN") !== "en-IN") throw new Error(`The rule-based scorer works in English only; ${LANGUAGES[attempt.language as Language]?.name ?? "this language"} practice needs Claude scoring. Try again in a moment.`);
   if (mode === "offline") return scoreDetailing(attempt, brand, offlineJudgement(attempt, brand), { evaluator: "offline" });
   let err: unknown;
   for (let i = 0; i < 2; i++) {
@@ -539,6 +544,33 @@ interface DoctorCtx {
   turns: Turn[]; // includes the new MR turn
   state: DoctorState;
   doctorTurnId: string;
+  language?: Language;
+}
+
+/** How the doctor should speak in a non-English practice. */
+function languageBlock(lang: Language | undefined, brandName: string): string {
+  if (!lang || lang === "en-IN") return "";
+  const name = LANGUAGES[lang].name;
+  return `
+LANGUAGE: This practice is in ${name}. Speak the way doctors in India actually talk to MRs: mostly ${name}, keeping common English medical and product words in English (acne, spray, study, percent, prescription, ${brandName}). Write ${name} words in ${name} script and English words in Latin letters. Write numbers as digits (97%). The MR may mix ${name} and English; speech recognition may garble words.`;
+}
+
+/** Puts a fixed line (e.g. the doctor's opening) into the practice language. Falls back to the English line. */
+export async function localizeLine(text: string, lang: Language, brandName: string): Promise<string> {
+  if (lang === "en-IN") return text;
+  try {
+    const out = await callTool<{ text: string }>({
+      model: MODELS.customer,
+      system: `Translate this line, spoken by an Indian dermatologist to a pharma rep, into natural spoken ${LANGUAGES[lang].name} as doctors in India say it: mostly ${LANGUAGES[lang].name} in its own script, keeping common English words (doctor, MR, clinic, ${brandName}) in English. Keep it as short as the original.`,
+      messages: [{ role: "user", content: text }],
+      tool: { name: "translated_line", description: "The translated line.", input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+      maxTokens: 200,
+      timeoutMs: 8000,
+    });
+    return out?.text?.trim() || text;
+  } catch {
+    return text;
+  }
 }
 
 const NEED_CUES: Record<string, Record<string, string[]>> = {
@@ -659,7 +691,7 @@ ${situation.doctorLine ? `TODAY'S SITUATION: ${situation.name}. Early in the cal
 What you know: you treat truncal and back acne and know BPO gels and washes. You do not know this product's details until the MR tells you. If the MR claims something odd (cures acne, no side effects, numbers that sound off), question it.
 Agree to a next step ONLY when the MR asks for it AND your needs are met${situation.doctorLine ? " AND the situation is handled" : ""}. Then say something like "${style.agreeLine}" and set agreement to "${style.id === "analyzer" ? "consider" : style.id === "persuader" ? "samples" : "trial"}". If the MR asks too early, push back like "${style.notYetLine}".
 ${style.id === "autocrat" ? "If the MR talks for long, interrupt: \"No long story. Key point.\"" : ""}
-Speak briefly (under 30 words), naturally, like a real Indian doctor between patients. No lists or stage directions.`;
+Speak briefly: one or two short sentences, under 25 words, naturally, like a real Indian doctor between patients. No lists or stage directions.${languageBlock(ctx.language, brand.brand)}`;
   const messages = ctx.turns.map((t) => ({ role: (t.speaker === "rep" ? "user" : "assistant") as "user" | "assistant", content: t.speaker === "rep" ? `MR: ${t.text}` : t.text }));
   if (messages[0]?.role === "assistant") messages.unshift({ role: "user", content: "(The MR knocks and enters your clinic.)" });
   const merged: typeof messages = [];
@@ -690,6 +722,7 @@ export async function doctorRespond(ctx: DoctorCtx, mode: "claude" | "offline"):
   try {
     return { ...(await claudeDoctor(ctx)), engine: "claude" };
   } catch (e: any) {
-    return { ...offlineDoctor(ctx), engine: "offline", note: `Claude doctor unavailable (${e?.message ?? "error"}); scripted doctor answered this turn.` };
+    const lang = ctx.language && ctx.language !== "en-IN" ? ` in English (the scripted doctor can't speak ${LANGUAGES[ctx.language].name})` : "";
+    return { ...offlineDoctor(ctx), engine: "offline", note: `Claude doctor unavailable (${e?.message ?? "error"}); scripted doctor answered this turn${lang}.` };
   }
 }

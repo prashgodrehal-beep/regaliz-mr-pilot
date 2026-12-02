@@ -150,3 +150,58 @@ The store now has two backends behind the same functions: Postgres when `DATABAS
 Bug found and fixed while testing: JSON was double-encoded by the production driver (PGlite's own driver hid it). Values are now sent as text and converted in SQL.
 
 **NOT RUN here:** a real Supabase project over the internet, and a real Vercel deployment. Follow docs/DEPLOY-VERCEL.md, then check `/api/health`.
+
+## Update — practise without scoring, faster doctor replies
+
+**Practise without scoring.** Ending a practice no longer scores it. The MR sees "Practice ended" with their local recording and chooses **Score this attempt** or **Discard and practise again**. Discarded practice is deleted from the database; leaving the page mid-practice deletes it too (browser beacon); starting a new practice clears that MR's leftover unscored sessions for the brand. Scored attempts are never deleted this way.
+
+**Faster replies.**
+1. The doctor's voice starts once ~0.8 s of audio has arrived (MediaSource streaming), not after the whole clip. Browsers without MediaSource download each part first.
+2. Two-sentence replies are voiced in two parts requested together; part 1 plays while part 2 is voiced.
+3. Doctor lines are signed by the server, so the voice request needs no database read; unsigned text is refused (403).
+4. Doctor replies capped at one or two short sentences (under 25 words).
+5. "Doctor replies after you pause for" setting: 0.5 / 0.7 (default, was 0.8) / 1 second.
+6. Analyzer and Socializer speak a little faster (pace 1.05).
+7. A reply-time readout under the call controls: total, pause wait, reply (server, of which AI), voice start.
+
+| Check | Result | How |
+|---|---|---|
+| Ending a call leaves the attempt unscored until the MR chooses | PASS | Browser + API |
+| Discard deletes the attempt (404 afterwards) | PASS | Browser + API |
+| Leaving mid-practice deletes the attempt | PASS | Browser (navigate away) + API |
+| Discard never deletes a scored attempt; purge only touches that MR + brand | PASS | Unit, file + Postgres |
+| Signed voice links used; forged text refused (403) | PASS | Browser + HTTP |
+| Two-sentence reply voiced in two parts | PASS | Browser, Sarvam stand-in log |
+| Streaming playback (MediaSource) in Chrome | PASS | Browser |
+| Reply-time readout shown | PASS | Browser |
+| All suites | PASS | unit 60, API 23, sales UI 23, voice 16, detailing 28, pilot 28 |
+
+**NOT RUN here:** real Sarvam and real network delays. Use the reply-time readout on your laptop and on Vercel to see the actual numbers.
+
+## Update — doctor no longer talks over the MR; practice languages (preview)
+
+**Overlap fix.** From the MR's recording (2 min 50 s): at ~29 s the MR paused 2.2 s, which ended the turn; they resumed at 31.4 s and the doctor's reply then played over them. Short bursts at ~84 s and ~85 s ("okay"-like) each triggered another full doctor reply.
+- If the MR says anything after a turn is sent (still talking, or a remark already finished and queued), the doctor's reply is held back. The server removes it, the doctor's state goes back to before it, and the doctor answers everything in one reply.
+- A lone one- or two-word remark waits 0.9 s longer before counting as a turn, so "okay" joins what the MR says next.
+
+**Practice language (preview).** English, Hindi, Kannada, Tamil, Telugu, Malayalam.
+- Listening: Chrome's speech recognition in the chosen language.
+- Doctor: Claude replies in that language, mixed with English medical words as Indian doctors speak; the opening line is translated by Claude (falls back to English).
+- Voice: Sarvam Bulbul v3 with that language code; voice links are signed per language.
+- Scoring: Claude judges meaning in any language; numbers must still match. Pace (words per minute) is not judged outside English; delivery is scored on pauses, fillers and time. The rule-based scorer and the live step tracker are English-only.
+- Non-English practice is refused when Claude isn't connected (page and server).
+
+| Check | Result | How |
+|---|---|---|
+| Reply arriving mid-speech is held back; final transcript DR MR MR DR | PASS | Browser, server slowed to 2.5 s (test-only setting) |
+| Extra remark made before a slow reply gets one combined answer | PASS | Browser, slowed server |
+| Lone "okay" joins the next utterance | PASS | Browser |
+| Held reply removed and doctor state restored; stale requests ignored | PASS | Unit |
+| Language picker; Kannada blocked offline (page + 409) | PASS | Browser + API |
+| Doctor test sound voiced with kn-IN and Kannada text | PASS | Browser, Sarvam stand-in log |
+| Claude doctor prompt carries the language; opening translation + fallback | PASS | Unit, mocked Claude |
+| Hindi (danda) and Kannada sentence splitting; per-language signatures | PASS | Unit |
+| Non-English delivery scoring; English-only scorer refuses | PASS | Unit |
+| All suites | PASS | unit 67, API 23, sales UI 23, voice 16, detailing 28, pilot 28, overlap 9 |
+
+**NOT RUN here:** real Claude in Indian languages, real Sarvam voices per language (Sarvam doesn't document whether every speaker supports every language), and Chrome's recognition accuracy for Kannada/Hindi speech on a real mic.

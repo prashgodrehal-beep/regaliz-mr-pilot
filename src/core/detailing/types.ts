@@ -179,6 +179,18 @@ export const DetailingEvaluationSchema = z.object({
 });
 export type DetailingEvaluation = z.infer<typeof DetailingEvaluationSchema>;
 
+/** Practice languages. English is fully supported; the others are a preview that needs the AI doctor (Claude) online. */
+export const LANGUAGES = {
+  "en-IN": { name: "English", sample: "Good morning. Yes, this is how I will sound in your practice call." },
+  "hi-IN": { name: "Hindi", sample: "नमस्ते। आपकी प्रैक्टिस कॉल में मेरी आवाज़ ऐसी होगी।" },
+  "kn-IN": { name: "Kannada", sample: "ನಮಸ್ಕಾರ. ನಿಮ್ಮ ಅಭ್ಯಾಸ ಕರೆಯಲ್ಲಿ ನನ್ನ ಧ್ವನಿ ಹೀಗಿರುತ್ತದೆ." },
+  "ta-IN": { name: "Tamil", sample: "வணக்கம். உங்கள் பயிற்சி அழைப்பில் என் குரல் இப்படித்தான் இருக்கும்." },
+  "te-IN": { name: "Telugu", sample: "నమస్కారం. మీ ప్రాక్టీస్ కాల్‌లో నా గొంతు ఇలా ఉంటుంది." },
+  "ml-IN": { name: "Malayalam", sample: "നമസ്കാരം. നിങ്ങളുടെ പരിശീലന കോളിൽ എന്റെ ശബ്ദം ഇങ്ങനെയായിരിക്കും." },
+} as const;
+export const LanguageSchema = z.enum(["en-IN", "hi-IN", "kn-IN", "ta-IN", "te-IN", "ml-IN"]);
+export type Language = z.infer<typeof LanguageSchema>;
+
 export const DetailingAttemptSchema = z.object({
   id: z.string(),
   orgId: z.string(),
@@ -195,6 +207,10 @@ export const DetailingAttemptSchema = z.object({
   /** Older attempts keep their score but drop their transcript (only the latest 2 per brand keep it). */
   transcriptKept: z.boolean().default(true),
   doctor: DoctorStateSchema,
+  /** Language of the practice (listening, doctor's speech and voice). */
+  language: LanguageSchema.default("en-IN"),
+  /** The doctor's state before their latest reply, so a reply the MR talked over can be taken back. */
+  doctorUndo: z.object({ turnId: z.string(), state: DoctorStateSchema }).nullable().default(null),
   evaluation: DetailingEvaluationSchema.nullable(),
   evaluationError: z.string().nullable(),
   engineNotes: z.array(z.string()).default([]),

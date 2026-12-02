@@ -10,7 +10,7 @@ const brand = REGABPO_SPRAY;
 function attempt(mode: "solo" | "doctor", styleId: StyleId | null, situationId: SituationId = "none"): DetailingAttempt {
   return {
     id: "d-test", orgId: "demo-org", repName: "Test MR", brandId: brand.id, brandVersion: 1, mode, styleId, situationId,
-    channel: "voice", engine: "offline", status: "in_progress", turns: [], transcriptKept: true, doctor: initialDoctorState(),
+    channel: "voice", engine: "offline", status: "in_progress", turns: [], transcriptKept: true, doctor: initialDoctorState(), language: "en-IN", doctorUndo: null,
     evaluation: null, evaluationError: null, engineNotes: [], startedAt: "", endedAt: null,
   };
 }

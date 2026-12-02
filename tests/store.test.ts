@@ -20,7 +20,7 @@ function pgliteRunner(db: PGlite): SqlRunner {
 const det = (id: string, rep: string, brand: string, startedAt: string, status: DetailingAttempt["status"] = "evaluated"): DetailingAttempt => ({
   id, orgId: "demo-org", repName: rep, brandId: brand, brandVersion: 1, mode: "solo", styleId: null, situationId: "none",
   channel: "voice", engine: "offline", status, turns: [{ id: "r1", speaker: "rep", text: `hello ${id}`, startMs: 0, endMs: 1000, interrupted: false, confidence: 0.9 }],
-  transcriptKept: true, doctor: {} as any, evaluation: null, evaluationError: null, engineNotes: [], startedAt, endedAt: null,
+  transcriptKept: true, doctor: {} as any, language: "en-IN", doctorUndo: null, evaluation: null, evaluationError: null, engineNotes: [], startedAt, endedAt: null,
 });
 
 for (const kind of ["file", "postgres"] as const) {
@@ -92,6 +92,22 @@ for (const kind of ["file", "postgres"] as const) {
       const ravi = await repo.listDetailing("demo-org", { repName: "Ravi" });
       expect(ravi.map((a) => a.id).sort()).toEqual(["d0", "d1", "d2", "d3"]);
       expect((await repo.listDetailing("other-org")).length).toBe(0);
+    });
+
+    it("discards unscored practice, never a scored attempt", async () => {
+      await repo.saveDetailing(det("u1", "Meena", "regabpo-spray", "2026-12-01T10:00:00Z", "ended"));
+      await repo.saveDetailing({ ...det("s1", "Meena", "regabpo-spray", "2026-12-01T09:00:00Z"), evaluation: { total: 80 } as any });
+      expect(await repo.discardDetailing("u1")).toBe("deleted");
+      expect(await repo.getDetailing("u1")).toBeNull();
+      expect(await repo.discardDetailing("s1")).toBe("scored");
+      expect(await repo.getDetailing("s1")).not.toBeNull();
+      expect(await repo.discardDetailing("nope")).toBe("missing");
+      await repo.saveDetailing(det("u2", "Meena", "regabpo-spray", "2026-12-01T11:00:00Z", "in_progress"));
+      await repo.saveDetailing(det("u3", "Meena", "other-brand", "2026-12-01T11:00:00Z", "ended"));
+      expect(await repo.purgeUnscored("demo-org", "Meena", "regabpo-spray")).toBe(1);
+      expect(await repo.getDetailing("u2")).toBeNull();
+      expect(await repo.getDetailing("u3")).not.toBeNull(); // other brands untouched
+      expect(await repo.getDetailing("s1")).not.toBeNull(); // scored kept
     });
 
     it("reset puts the sample content back", async () => {

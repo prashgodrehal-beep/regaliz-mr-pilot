@@ -1,3 +1,6 @@
+import { speechUrls } from "@/server/speechSign";
+import { LANGUAGES, LanguageSchema } from "@/core/detailing/types";
+import { localizeLine } from "@/core/detailing/engine";
 import { z } from "zod";
 import { repo, newId } from "@/server/store";
 import { aiMode } from "@/core/ai";
@@ -17,11 +20,16 @@ export const POST = route(async (req: Request) => {
       styleId: StyleIdSchema.nullable().default(null),
       situationId: SituationIdSchema.default("none"),
       channel: z.enum(["voice", "typed"]),
+      language: LanguageSchema.default("en-IN"),
     }),
   );
   const brand = getBrand(b.brandId);
   if (b.mode === "doctor" && !b.styleId) return fail("Choose a doctor for a doctor call.");
   const style = b.styleId ? getStyle(b.styleId) : null;
+  if (b.language !== "en-IN" && aiMode() !== "claude") return fail(`${LANGUAGES[b.language].name} practice needs the AI doctor (Claude) to be connected. Practise in English for now.`, 409);
+  const opening = b.mode === "doctor" && style ? await localizeLine(style.openingLine, b.language, brand.brand) : null;
+  // Unscored practice is not kept: clear this MR's earlier unscored sessions for this brand.
+  await repo.purgeUnscored(ORG, b.repName, brand.id);
   const a = await repo.saveDetailing({
     id: newId("det"),
     orgId: ORG,
@@ -34,14 +42,16 @@ export const POST = route(async (req: Request) => {
     channel: b.channel,
     engine: aiMode(),
     status: "in_progress",
-    turns: b.mode === "doctor" && style ? [{ id: "T1", speaker: "customer", text: style.openingLine, startMs: null, endMs: null, interrupted: false, confidence: null }] : [],
+    turns: opening ? [{ id: "T1", speaker: "customer", text: opening, startMs: null, endMs: null, interrupted: false, confidence: null }] : [],
     transcriptKept: true,
     doctor: initialDoctorState(),
+    language: b.language,
+    doctorUndo: null,
     evaluation: null,
     evaluationError: null,
     engineNotes: [],
     startedAt: new Date().toISOString(),
     endedAt: null,
   });
-  return ok(a, 201);
+  return ok({ ...a, speech: Object.fromEntries(a.turns.map((t) => [t.id, speechUrls(a.styleId, t.text, a.language)])) }, 201);
 });

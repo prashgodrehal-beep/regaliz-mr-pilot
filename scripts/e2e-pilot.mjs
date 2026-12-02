@@ -128,7 +128,8 @@ const LINES = [
     await p.waitForFunction(() => document.querySelector(".callstate")?.textContent === "Listening", null, { timeout: 15000 });
   }
   await p.screenshot({ path: `${OUT}/33-pilot-video-call.png`, fullPage: false });
-  await p.getByRole("button", { name: "End call and score" }).click();
+  await p.getByRole("button", { name: "End call" }).click();
+  await p.getByRole("button", { name: "Score this attempt" }).click();
   await p.locator(".score").waitFor({ timeout: 20000 });
   log(true, "Call ends and is scored as usual");
   log((await p.evaluate(() => window.__vpLiveTracks())) === 0, "Microphone released after the call");
@@ -144,8 +145,8 @@ const LINES = [
   await p.waitForFunction(() => document.querySelector(".tile-badge.rec"), null, { timeout: 10000 });
   log((await p.locator(".stage .tile").count()) === 1, "Solo run-through shows just the MR tile, marked Recording");
   await p.screenshot({ path: `${OUT}/34-pilot-solo.png` });
-  await p.getByRole("button", { name: "Finish and score" }).click();
-  await p.locator(".score, h2:has-text('Scoring')").first().waitFor({ timeout: 20000 });
+  await p.getByRole("button", { name: "Finish" }).click();
+  await p.getByRole("heading", { name: "Practice ended" }).waitFor({ timeout: 20000 });
 
   log(errors.length === 0, "No page errors", errors.join(" | "));
   console.log(`\n${pass} passed, ${fail} failed`);
